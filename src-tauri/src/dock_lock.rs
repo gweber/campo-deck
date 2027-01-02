@@ -22,6 +22,10 @@
 //!   permission while an active tap runs can freeze input system-wide, so a
 //!   probe tap checks the permission every second and the real tap is torn down
 //!   the moment the probe fails.
+//! - A refused tap isn't asked for every second. Each refused attempt leaves a Mach port
+//!   behind in the app, and macOS ends an app with some 300,000 of them: a lock without its
+//!   permission reached that within a week. `Refusals` spaces the attempts out, and a
+//!   permission that arrives is noticed without one.
 //! - Permission is requested only when the user turns the setting on.
 //!
 //! Touches on the Edge never reach this tap: `touch.rs` seizes the touchscreen,
@@ -32,6 +36,7 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 /// A rectangle in global display points (top-left origin, like CGEvent locations).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +190,26 @@ pub fn hold(zones: &[Zone], x: f64, y: f64) -> Option<(f64, f64)> {
     None
 }
 
+/// The longest wait between two attempts macOS keeps refusing.
+const PATIENCE: Duration = Duration::from_secs(600);
+/// A tap that lasted this long wasn't refused in any way that counts.
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// How often macOS has refused the tap in a row, and so how long to leave it alone.
+#[derive(Default)]
+struct Refusals(u32);
+impl Refusals {
+    /// Notes how an attempt went: how long the tap ran, or `None` when it was refused. One
+    /// that came and went at once counts as refused too.
+    fn note(&mut self, ran: Option<Duration>) {
+        self.0 = if ran.is_some_and(|t| t >= SETTLED) { 0 } else { self.0.saturating_add(1) };
+    }
+    /// 1 s, 2 s, 4 s … up to `PATIENCE`.
+    fn pause(&self) -> Duration {
+        Duration::from_secs(1u64 << self.0.saturating_sub(1).min(16)).min(PATIENCE)
+    }
+}
+
 /// What the lock is doing, for Settings.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", content = "detail", rename_all = "camelCase")]
@@ -287,7 +312,7 @@ mod mac {
     use core_graphics::geometry::CGPoint;
     use std::ffi::c_void;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::Instant;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -355,13 +380,20 @@ mod mac {
     }
 
     pub fn run() {
+        let mut refusals = Refusals::default();
         loop {
             if !WANT.load(SeqCst) {
+                // Turning the lock off and on again starts afresh.
+                refusals = Refusals::default();
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
             match current_plan() {
-                Plan::Arm(zones) => guard(zones),
+                Plan::Arm(zones) => {
+                    refusals.note(guard(zones));
+                    wait(refusals.pause());
+                    continue;
+                }
                 Plan::NoExposedEdge => set_status(Status::NoExposedEdge),
                 Plan::NotNeeded(why) => set_status(Status::NotNeeded(why.into())),
                 Plan::Paused(why) => set_status(Status::Paused(why.into())),
@@ -372,9 +404,19 @@ mod mac {
         }
     }
 
+    /// Waits before the next attempt, but no longer than the setting stays on and the
+    /// permission stays as it is. Asking whether it's granted costs nothing and asks no one.
+    fn wait(pause: Duration) {
+        let (since, before) = (Instant::now(), allowed());
+        while since.elapsed() < pause && WANT.load(SeqCst) && allowed() == before {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     /// Runs the tap until the setting goes off, the arrangement no longer
-    /// needs it, or the permission goes away.
-    fn guard(zones: Vec<Zone>) {
+    /// needs it, or the permission goes away. Returns how long it ran, or `None` when macOS
+    /// refused it.
+    fn guard(zones: Vec<Zone>) -> Option<Duration> {
         let shared = Arc::new(Mutex::new(zones));
         let port: Arc<std::sync::atomic::AtomicPtr<c_void>> = Default::default();
         let (cb_zones, cb_port) = (shared.clone(), port.clone());
@@ -409,14 +451,15 @@ mod mac {
         );
         let Ok(tap) = tap else {
             set_status(if allowed() { Status::Stale } else { Status::NeedsPermission });
-            return;
+            return None;
         };
         let raw = tap.mach_port().as_concrete_TypeRef() as *mut c_void;
         port.store(raw, SeqCst);
-        let Ok(source) = tap.mach_port().create_runloop_source(0) else { return };
+        let Ok(source) = tap.mach_port().create_runloop_source(0) else { return None };
         let run_loop = CFRunLoop::get_current();
         run_loop.add_source(&source, unsafe { kCFRunLoopDefaultMode });
         tap.enable();
+        let since = Instant::now();
         set_status(Status::Active);
         crate::log("dock lock: on");
 
@@ -454,6 +497,7 @@ mod mac {
         port.store(std::ptr::null_mut(), SeqCst);
         drop(tap);
         crate::log("dock lock: off");
+        Some(since.elapsed())
     }
     /// Prints what the lock would do on this Mac right now, without prompting:
     /// `cargo test --lib dock_lock::mac::this_mac -- --ignored --nocapture`.
@@ -553,6 +597,23 @@ mod tests {
         assert_eq!(hold(&zones, 1000., 2400.), None, "above the band");
         assert_eq!(hold(&zones, 100., 2411.), None, "outside the Edge's stretch");
         assert_eq!(hold(&zones, 1000., 1691.), None, "the main display's open bottom");
+    }
+
+    #[test]
+    fn a_refused_lock_asks_ever_more_rarely_and_a_working_one_starts_afresh() {
+        let mut refusals = Refusals::default();
+        assert_eq!(refusals.pause(), Duration::from_secs(1), "a changed arrangement is looked at again at once");
+        let waits: Vec<u64> = (0..12).map(|_| { refusals.note(None); refusals.pause().as_secs() }).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 600]);
+        refusals.note(Some(Duration::from_secs(1)));
+        assert_eq!(refusals.pause(), PATIENCE, "a tap that is taken away at once is a refusal");
+        refusals.note(Some(SETTLED));
+        assert_eq!(refusals.pause(), Duration::from_secs(1));
+        // A month without the permission stays far below the 300,000 ports macOS ends an app for.
+        assert!(30 * 24 * 3600 / PATIENCE.as_secs() < 5_000);
+        refusals.0 = u32::MAX;
+        refusals.note(None);
+        assert_eq!(refusals.pause(), PATIENCE);
     }
 
     #[test]
